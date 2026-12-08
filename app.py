@@ -1,4 +1,5 @@
 import base64
+import html as html_lib
 import json
 import os
 import re
@@ -6,6 +7,7 @@ import shutil
 import subprocess
 import threading
 import time
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -31,6 +33,10 @@ LAST_BUILD_TIME = 0.0
 LAST_ENTRIES: list[dict] = []
 LAST_ERROR: str | None = None
 
+TINY_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+)
+
 
 def extract_folder_id(value: str) -> str:
     m = re.search(r"/folders/([a-zA-Z0-9_-]+)", value.strip())
@@ -44,25 +50,47 @@ def fetch_drive_apks(folder_id: str) -> list[dict]:
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+            ),
             "Accept-Language": "fr-FR,fr;q=0.9,en;q=0.8",
         },
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
-        html = resp.read().decode("utf-8", errors="ignore")
+        raw_html = resp.read().decode("utf-8", errors="ignore")
+
+    text = (
+        raw_html.replace("\\u0022", '"')
+        .replace("\\u0027", "'")
+        .replace('\\"', '"')
+        .replace("\\/", "/")
+    )
 
     found: dict[str, str] = {}
-    for match in re.finditer(r'"([a-zA-Z0-9_-]{20,50})"\s*,\s*"([^"\r\n]+\.apk)"', html, re.IGNORECASE):
-        file_id, filename = match.group(1), match.group(2)
-        if file_id != folder_id:
-            found[file_id] = filename
 
-    if not found:
-        for match in re.finditer(r'"([^"\r\n]+\.apk)".{0,120}?"([a-zA-Z0-9_-]{20,50})"', html, re.IGNORECASE):
-            filename, file_id = match.group(1), match.group(2)
-            if file_id != folder_id:
-                found[file_id] = filename
+    patterns = [
+        r'"([a-zA-Z0-9_-]{20,50})"\s*,\s*"([^"\r\n]+\.apk)"',
+        r'"([^"\r\n]+\.apk)"\s*,\s*"([a-zA-Z0-9_-]{20,50})"',
+        r'"([^"\r\n]+\.apk)".{0,240}?"([a-zA-Z0-9_-]{20,50})"',
+    ]
 
+    for idx, pat in enumerate(patterns):
+        for match in re.finditer(pat, text, re.IGNORECASE):
+            if idx == 0:
+                file_id, filename = match.group(1), match.group(2)
+            else:
+                filename, file_id = match.group(1), match.group(2)
+            clean_name = html_lib.unescape(filename).strip()
+            if file_id != folder_id and clean_name.lower().endswith(".apk"):
+                found[file_id] = clean_name
+        if found:
+            break
+
+    print(
+        f"[DriveScan] html_len={len(text)}, apks={len(found)}, names={list(found.values())}",
+        flush=True,
+    )
     return [{"id": fid, "filename": fname} for fid, fname in found.items()]
 
 
@@ -70,12 +98,34 @@ def to_direct_url(file_id: str) -> str:
     return f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
 
 
-def download_apk(url: str, dest: Path) -> None:
+def download_apk(file_id: str, dest: Path) -> None:
+    url = to_direct_url(file_id)
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Render F-Droid Repo)"})
-    with urllib.request.urlopen(req, timeout=180) as resp, open(dest, "wb") as f:
-        shutil.copyfileobj(resp, f)
+    with urllib.request.urlopen(req, timeout=180) as resp:
+        content = resp.read()
+
+    # Si Google Drive renvoie une page HTML de confirmation, tente d'extraire le lien/jeton de confirmation
+    if not content.startswith(b"PK"):
+        page = content.decode("utf-8", errors="ignore")
+        action_match = re.search(r'action="(https://[^"]+)"', page)
+        confirm_match = re.search(r'name="confirm"\s+value="([^"]+)"', page)
+        uuid_match = re.search(r'name="uuid"\s+value="([^"]+)"', page)
+        if action_match:
+            params = {"id": file_id, "export": "download"}
+            if confirm_match:
+                params["confirm"] = confirm_match.group(1)
+            if uuid_match:
+                params["uuid"] = uuid_match.group(1)
+            confirm_url = f"{html_lib.unescape(action_match.group(1))}?{urllib.parse.urlencode(params)}"
+            req2 = urllib.request.Request(confirm_url, headers={"User-Agent": "Mozilla/5.0 (Render F-Droid Repo)"})
+            with urllib.request.urlopen(req2, timeout=180) as resp2:
+                content = resp2.read()
+
+    dest.write_bytes(content)
     if not zipfile.is_zipfile(dest):
-        raise RuntimeError(f"Réponse invalide pour {url} (vérifie le partage public sur Google Drive).")
+        raise RuntimeError(
+            f"Réponse invalide pour le fichier Drive ({file_id}) : vérifie le partage public en lecture."
+        )
 
 
 def parse_apk(apk_path: Path) -> dict:
@@ -119,7 +169,13 @@ def extract_icon(apk_path: Path, icon_rel: str | None, out_icon: Path) -> None:
                 out_icon.write_bytes(data)
 
 
-def ensure_fdroid_config_and_key(build_dir: Path, repo_url: str) -> None:
+def ensure_fdroid_config_and_key(build_dir: Path, repo_dir: Path, repo_url: str) -> None:
+    icons_dir = repo_dir / "icons"
+    icons_dir.mkdir(parents=True, exist_ok=True)
+    default_icon = icons_dir / "icon.png"
+    if not default_icon.exists():
+        default_icon.write_bytes(base64.b64decode(TINY_PNG_B64))
+
     keystore_path = build_dir / "keystore.p12"
     if KEYSTORE_B64:
         keystore_path.write_bytes(base64.b64decode(KEYSTORE_B64))
@@ -204,9 +260,10 @@ def rebuild_repo(force: bool = False, repo_url: str = "https://server-uixdev-sto
             url_map: dict[str, str] = {}
 
             for idx, item in enumerate(drive_apks, start=1):
-                direct_url = to_direct_url(item["id"])
+                file_id = item["id"]
+                direct_url = to_direct_url(file_id)
                 temp_apk = APK_CACHE_DIR / f"app_{idx}.apk"
-                download_apk(direct_url, temp_apk)
+                download_apk(file_id, temp_apk)
 
                 meta = parse_apk(temp_apk)
                 pkg = meta["package_name"]
@@ -230,7 +287,7 @@ def rebuild_repo(force: bool = False, repo_url: str = "https://server-uixdev-sto
                 )
 
             if entries:
-                ensure_fdroid_config_and_key(BUILD_DIR, repo_url)
+                ensure_fdroid_config_and_key(BUILD_DIR, REPO_DIR, repo_url)
                 subprocess.run(["fdroid", "update", "--create-metadata", "--pretty"], cwd=BUILD_DIR, check=True)
                 rewrite_jar_urls(REPO_DIR / "index-v1.jar", url_map)
                 for apk_file in REPO_DIR.glob("*.apk"):
@@ -260,15 +317,15 @@ def home():
     cards = "".join(
         f"""
         <div style="background:#181818;border:1px solid #2c2c2c;border-radius:10px;padding:1rem;margin-bottom:1rem;">
-          <h3 style="margin:0 0 .4rem 0;">{e['name']} <small style="color:#90caf9;">v{e['version_name']} ({e['version_code']})</small></h3>
-          <div style="color:#aaa;font-size:.88rem;">Fichier Drive : <code>{e['drive_filename']}</code> · Package : <code>{e['package_name']}</code></div>
-          <a href="{e['download_url']}" target="_blank" rel="noopener" style="display:inline-block;margin-top:.6rem;padding:.45rem .8rem;background:#1976d2;color:#fff;text-decoration:none;border-radius:6px;font-size:.9rem;">Télécharger l'APK sur Google Drive</a>
+          <h3 style="margin:0 0 .4rem 0;">{html_lib.escape(str(e['name']))} <small style="color:#90caf9;">v{html_lib.escape(str(e['version_name']))} ({e['version_code']})</small></h3>
+          <div style="color:#aaa;font-size:.88rem;">Fichier Drive : <code>{html_lib.escape(str(e['drive_filename']))}</code> · Package : <code>{html_lib.escape(str(e['package_name']))}</code></div>
+          <a href="{html_lib.escape(str(e['download_url']))}" target="_blank" rel="noopener" style="display:inline-block;margin-top:.6rem;padding:.45rem .8rem;background:#1976d2;color:#fff;text-decoration:none;border-radius:6px;font-size:.9rem;">Télécharger l'APK sur Google Drive</a>
         </div>
         """
         for e in LAST_ENTRIES
     )
     err_html = (
-        f'<div style="background:#4a1515;border:1px solid #b71c1c;padding:1rem;border-radius:8px;margin-bottom:1rem;"><strong>Erreur :</strong> {LAST_ERROR}</div>'
+        f'<div style="background:#4a1515;border:1px solid #b71c1c;padding:1rem;border-radius:8px;margin-bottom:1rem;"><strong>Erreur :</strong> {html_lib.escape(str(LAST_ERROR))}</div>'
         if LAST_ERROR
         else ""
     )
@@ -285,7 +342,7 @@ def home():
   {err_html}
   <div style="background:#1c1c1c;border:1px solid #333;border-radius:10px;padding:1rem;margin-bottom:1.5rem;">
     <p style="margin-top:0;"><strong>URL du dépôt à ajouter dans F-Droid :</strong></p>
-    <p><code>{repo_url}</code></p>
+    <p><code>{html_lib.escape(repo_url)}</code></p>
     <form method="POST" action="/refresh" style="margin:0;">
       <button type="submit" style="padding:.55rem 1rem;background:#2e7d32;color:#fff;border:none;border-radius:6px;cursor:pointer;font-weight:600;">Actualiser depuis Google Drive</button>
     </form>
