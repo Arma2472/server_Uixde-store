@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import re
@@ -21,7 +22,9 @@ DRIVE_FOLDER_URL = os.environ.get(
     "https://drive.google.com/drive/folders/1C-SXbNAw43ydZ67Dn8t6RJRtFzL9GX3K?usp=drive_link",
 )
 KEYSTORE_B64 = os.environ.get("FDROID_KEYSTORE_B64", "").strip()
-KEYSTORE_PASS = os.environ.get("FDROID_KEYSTORE_PASS", "").strip()
+KEYSTORE_PASS = os.environ.get("FDROID_KEYSTORE_PASS", "fdroid-repo-pass").strip()
+KEY_PASS = os.environ.get("FDROID_KEY_PASS", "").strip() or KEYSTORE_PASS
+KEY_ALIAS = os.environ.get("FDROID_KEY_ALIAS", "fdroid-repo-key").strip()
 
 BUILD_LOCK = threading.Lock()
 LAST_BUILD_TIME = 0.0
@@ -116,6 +119,53 @@ def extract_icon(apk_path: Path, icon_rel: str | None, out_icon: Path) -> None:
                 out_icon.write_bytes(data)
 
 
+def ensure_fdroid_config_and_key(build_dir: Path, repo_url: str) -> None:
+    keystore_path = build_dir / "keystore.p12"
+    if KEYSTORE_B64:
+        keystore_path.write_bytes(base64.b64decode(KEYSTORE_B64))
+
+    config_path = build_dir / "config.yml"
+    config_text = (
+        f'repo_url: "{repo_url}"\n'
+        'repo_name: "Dépôt F-Droid Google Drive"\n'
+        'repo_description: "Dépôt synchronisé depuis Google Drive"\n'
+        "archive_older: 0\n"
+        'keystore: "keystore.p12"\n'
+        f'keystorepass: "{KEYSTORE_PASS}"\n'
+        f'keypass: "{KEY_PASS}"\n'
+        f'repo_keyalias: "{KEY_ALIAS}"\n'
+    )
+    config_path.write_text(config_text, encoding="utf-8")
+
+    if not keystore_path.exists():
+        subprocess.run(
+            [
+                "keytool",
+                "-genkeypair",
+                "-v",
+                "-keystore",
+                str(keystore_path),
+                "-storetype",
+                "PKCS12",
+                "-alias",
+                KEY_ALIAS,
+                "-keyalg",
+                "RSA",
+                "-keysize",
+                "4096",
+                "-validity",
+                "10000",
+                "-storepass",
+                KEYSTORE_PASS,
+                "-keypass",
+                KEY_PASS,
+                "-dname",
+                "CN=FDroidRepo, OU=Dev, O=UixDev, L=City, S=State, C=FR",
+            ],
+            check=True,
+        )
+
+
 def rewrite_jar_urls(jar_path: Path, url_map: dict[str, str]) -> None:
     if not jar_path.exists():
         return
@@ -135,10 +185,9 @@ def rewrite_jar_urls(jar_path: Path, url_map: dict[str, str]) -> None:
     shutil.move(str(tmp_jar), str(jar_path))
 
 
-def rebuild_repo(force: bool = False) -> None:
+def rebuild_repo(force: bool = False, repo_url: str = "https://server-uixdev-store.onrender.com/repo") -> None:
     global LAST_BUILD_TIME, LAST_ENTRIES, LAST_ERROR
     with BUILD_LOCK:
-        # Évite de rescanner Drive à chaque fichier demandé par F-Droid si déjà généré il y a < 120s
         if not force and (time.time() - LAST_BUILD_TIME) < 120 and (REPO_DIR / "index-v1.jar").exists():
             return
 
@@ -147,10 +196,6 @@ def rebuild_repo(force: bool = False) -> None:
                 shutil.rmtree(BUILD_DIR)
             REPO_DIR.mkdir(parents=True, exist_ok=True)
             APK_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-
-            if KEYSTORE_B64:
-                import base64
-                (BUILD_DIR / "keystore.p12").write_bytes(base64.b64decode(KEYSTORE_B64))
 
             folder_id = extract_folder_id(DRIVE_FOLDER_URL)
             drive_apks = fetch_drive_apks(folder_id)
@@ -184,12 +229,12 @@ def rebuild_repo(force: bool = False) -> None:
                     }
                 )
 
-            subprocess.run(["fdroid", "update", "--create-metadata", "--pretty"], cwd=BUILD_DIR, check=True)
-            rewrite_jar_urls(REPO_DIR / "index-v1.jar", url_map)
-
-            # Supprime les APK du répertoire /tmp/fdroid_build/repo pour libérer l'espace disque
-            for apk_file in REPO_DIR.glob("*.apk"):
-                apk_file.unlink()
+            if entries:
+                ensure_fdroid_config_and_key(BUILD_DIR, repo_url)
+                subprocess.run(["fdroid", "update", "--create-metadata", "--pretty"], cwd=BUILD_DIR, check=True)
+                rewrite_jar_urls(REPO_DIR / "index-v1.jar", url_map)
+                for apk_file in REPO_DIR.glob("*.apk"):
+                    apk_file.unlink()
 
             LAST_ENTRIES = entries
             LAST_ERROR = None
@@ -199,15 +244,19 @@ def rebuild_repo(force: bool = False) -> None:
             raise
 
 
+def current_repo_url() -> str:
+    host = request.host or "server-uixdev-store.onrender.com"
+    return f"https://{host}/repo"
+
+
 @app.route("/")
 def home():
+    repo_url = current_repo_url()
     try:
-        rebuild_repo(force=False)
+        rebuild_repo(force=False, repo_url=repo_url)
     except Exception:
         pass
 
-    base_url = request.host_url.rstrip("/")
-    repo_url = f"{base_url}/repo"
     cards = "".join(
         f"""
         <div style="background:#181818;border:1px solid #2c2c2c;border-radius:10px;padding:1rem;margin-bottom:1rem;">
@@ -218,7 +267,11 @@ def home():
         """
         for e in LAST_ENTRIES
     )
-    err_html = f'<div style="background:#4a1515;border:1px solid #b71c1c;padding:1rem;border-radius:8px;margin-bottom:1rem;"><strong>Erreur :</strong> {LAST_ERROR}</div>' if LAST_ERROR else ""
+    err_html = (
+        f'<div style="background:#4a1515;border:1px solid #b71c1c;padding:1rem;border-radius:8px;margin-bottom:1rem;"><strong>Erreur :</strong> {LAST_ERROR}</div>'
+        if LAST_ERROR
+        else ""
+    )
 
     html = f"""<!doctype html>
 <html lang="fr">
@@ -246,8 +299,9 @@ def home():
 
 @app.route("/refresh", methods=["POST", "GET"])
 def refresh():
+    repo_url = current_repo_url()
     try:
-        rebuild_repo(force=True)
+        rebuild_repo(force=True, repo_url=repo_url)
     except Exception:
         pass
     return redirect("/")
@@ -255,7 +309,8 @@ def refresh():
 
 @app.route("/repo/<path:filename>")
 def serve_repo_file(filename: str):
-    rebuild_repo(force=False)
+    repo_url = current_repo_url()
+    rebuild_repo(force=False, repo_url=repo_url)
     return send_from_directory(REPO_DIR, filename)
 
 
